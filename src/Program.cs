@@ -26,9 +26,18 @@ namespace SapRExport
             }
 
             if (args[0] == "--test-player")
-                return PlayerTest.Run(args[1], args[2], int.Parse(args[3]),
+            {
+                if (args.Length < 7)
+                {
+                    Console.Error.WriteLine("usage: cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...]");
+                    return 1;
+                }
+                return PlayerTest.Run(args[1], int.Parse(args[2]),
+                                      Convert.ToInt32(args[3], 16),
                                       Convert.ToInt32(args[4], 16),
-                                      args.Length > 5 ? int.Parse(args[5]) : 1);
+                                      int.Parse(args[5]),
+                                      new List<string>(args).GetRange(6, args.Length - 6));
+            }
 
             Console.WriteLine("cmc2lzss " + Version);
             Settings settings;
@@ -89,6 +98,11 @@ namespace SapRExport
             // One .sap (raw SAP-R, one row per update) and one or more .lz16 (LZSS) per subsong.
             foreach (Subsong sub in layout.Subsongs)
             {
+                // A part is whole frames: row 0 is the first update (the literal start state), and the part
+                // ends on the last update of its last frame. So it holds UpdatesPerFrame * F rows; a last
+                // partial frame is dropped.
+                int upf = dump.UpdatesPerFrame;
+                sub.Length = upf * (sub.Length / upf);
                 string sapr = Path.Combine(outDir, baseName + "_" + sub.Index + ".sap");
                 PokeyDumper.WriteSapR(rows, sub.FirstFrame, sub.Length, sapr, author, originalName);
                 sub.Path = sapr;
@@ -125,7 +139,7 @@ namespace SapRExport
 
         // ---------------------------------------------------------------- command line
 
-        internal const string Version = "1.0";
+        internal const string Version = "1.01";
 
         private sealed class Settings
         {
@@ -234,13 +248,13 @@ namespace SapRExport
         {
             w.WriteLine(
 @"cmc2lzss - converts Atari CMC / CMS (SDCMC) / DMC / CM3 modules into POKEY register streams.
-       version 1.0
+       version 1.01
        Writes SAP-R text files (.sap) and LZSS streams (.lz16) for the players in players/lz16.
 
 USAGE
   cmc2lzss <module> [name=value ...]
   cmc2lzss -h | --help
-  cmc2lzss --test-player <player.xex> <subsong.sap> <values-per-row> <get_byte-hex> [updates-per-frame]
+  cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...]
 
 OPTIONS  (name=value, in any order; plain values after the module also work, in the order below)
   song=N          song index in the module, 0..999. Default 0.
@@ -289,14 +303,15 @@ EXAMPLES
   cmc2lzss CYBER.CMS mono-safe=detune seconds=60
       Detune fix for the first 60 seconds.
 
-  cmc2lzss --test-player players\lz16\player18.xex GEARS_s0_0.sap 18 0x1234
-      Runs a built player in the 6502 core and compares it with the .sap. 0x1234 is the
-      address of song_end in the player's listing (player18.lab / .lst).
+  cmc2lzss --test-player players\lz16\player18.xex 18 0x3D87 0x3D7D 2 GEARS_s0_phase_0.sap GEARS_s0_phase_1.sap
+      Runs a built player in the 6502 core and plays its songs table: each part is checked
+      against the .sap of the same table entry (entry 0 = first .sap). 0x3D87 is get_byte and
+      0x3D7D is songs, both from the player's listing (player18.lst). 2 = updates per frame.
 
 EXIT CODES
   0  done          1  usage or option error
   2  loop layout did not verify against the capture
-  3  --test-player: mismatch or stream not consumed exactly");
+  3  --test-player: mismatch, or a part's stream not consumed exactly at its end");
         }
 
         private static bool ModuleIsCms(string module)
@@ -305,19 +320,18 @@ EXIT CODES
             return ext == ".CMS";
         }
 
-        // Stream row k of the encoded data (k = 0 is the initial state, which the player writes at init).
-        // Row 0 is a copy of the first captured row, so the player's init consumes exactly one update
-        // and every following VBI consumes exactly UpdatesPerFrame updates.
+        // Stream position k is captured row k of the part (k = 0 is the first update, written by init).
+        // The player decodes position 1 on its first VBI, so no row is stored twice.
         private static byte[] RowAt(List<byte[]> rows, int start, int k)
         {
-            return rows[start + Math.Max(k - 1, 0)];
+            return rows[start + k];
         }
 
-        // `streams` columns of count+1 rows, register values normalised as lzss-sap does.
+        // `streams` columns of `count` rows (one per update), register values normalised as lzss-sap does.
         // With withFlag, one more column (index 18) holds the phase-reset flag of each row.
         private static byte[][] Columns(List<byte[]> rows, int start, int count, int streams, bool withFlag)
         {
-            int n = count + 1;
+            int n = count;
             int total = withFlag ? streams + 1 : streams;
             var cols = new byte[total][];
             for (int i = 0; i < total; i++)
@@ -337,7 +351,7 @@ EXIT CODES
         // With withFlag, stream 9 carries the reset flag in the base rows (0 in the stereo rows).
         private static byte[][] Interleaved(List<byte[]> rows, int start, int count, bool withFlag)
         {
-            int n = count + 1;
+            int n = count;
             int total = withFlag ? 10 : 9;
             var cols = new byte[total][];
             for (int i = 0; i < total; i++)
@@ -397,9 +411,24 @@ EXIT CODES
             Console.WriteLine();
         }
 
+        private static readonly string[] RegNames =
+            { "AUDF1", "AUDC1", "AUDF2", "AUDC2", "AUDF3", "AUDC3", "AUDF4", "AUDC4", "AUDCTL" };
+
+        // Technical name of a stream: base POKEY register, "_R" for the stereo POKEY.
+        // Interleaved streams carry both chips in alternating rows, so they get both names.
+        private static string StreamName(string format, int i)
+        {
+            if (format == "interleaved")
+                return i == 9 ? "RESET_FLAG" : RegNames[i] + "/" + RegNames[i] + "_R";
+            if (format == "18")
+                return i == 18 ? "RESET_FLAG" : i < 9 ? RegNames[i] : RegNames[i - 9] + "_R";
+            return RegNames[i];   // mono
+        }
+
         private static void WriteLz16(string path, byte[][] cols, string label, string format)
         {
-            byte[] enc = LzssEncoder.Encode(cols);
+            bool[] skipped;
+            byte[] enc = LzssEncoder.Encode(cols, out skipped);
             byte[][] dec = LzssDecoder.Decode(enc, cols.Length, cols[0].Length);
 
             for (int i = 0; i < cols.Length; i++)
@@ -408,6 +437,13 @@ EXIT CODES
                         throw new InvalidOperationException(path + ": round trip mismatch at stream " + i + ", row " + f);
 
             File.WriteAllBytes(path, enc);
+
+            var skippedList = new List<string>();
+            for (int i = 0; i < cols.Length; i++)
+                if (skipped[i])
+                    skippedList.Add(i + " " + StreamName(format, i) + " (constant $" + cols[i][0].ToString("X2") + ")");
+            Console.WriteLine("skipped  : " + (skippedList.Count == 0 ? "none" : skippedList.Count + " of " + cols.Length +
+                              " streams: " + string.Join(", ", skippedList)));
             int raw = cols.Length * cols[0].Length;
             long[] t;
             if (!Totals.TryGetValue(format, out t))

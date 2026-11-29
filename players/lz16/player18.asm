@@ -10,11 +10,18 @@
 ; min length 1), but with 18 history buffers of 256 bytes (4608 bytes total)
 ; and a 3-byte skip header (17 bits, channels 17..1).
 ;
-; Entry points (for the test harness):
-;   $0600  init_song   (first call, sets up the song)
+; Songs: the "songs" table lists song parts, 5 bytes each:
+;   start address, end address (word), index of the next part * 5
+; Playback starts at songs+0. When a part ends, the next part is started; a part whose
+; next index is its own index loops forever. Example:
+;   songs  dta a(ingame,ingame2),5     ; play ingame, then ...
+;          dta a(ingame2,ingame_end),5 ; ... loop ingame2 forever
+;
+; Entry points:
+;   $0600  init_song   X = songs offset of the part to start (0, 5, 10, ...)
 ;   $0603  play_frame  (one frame, call once per VBI)
 ;
-; Assemble with MADS, the compressed song must be in song_18.lz16 next to this file:
+; Assemble with MADS. The .lz16 files are included from the msx folder next to this file:
 ;   mads player18.asm -o:player18.xex
 ;
     org $0600
@@ -41,6 +48,9 @@ upd_cnt     .ds 1
 hbyte       .ds 1
 bitcount    .ds 1
 hch         .ds 1
+song_end_lo .ds 1         ; end address of the current part
+song_end_hi .ds 1
+next_idx    .ds 1         ; songs offset of the part that follows the current one
 
 POKEY = $D200
 
@@ -50,15 +60,21 @@ buffers
 outbuf
     .ds NCH
 
-song_data
-    ins 'song_18.lz16'
-song_end
+.local msx
+ingame      ins 'JKO9_s2_phase_0_18_phase.lz16'
+ingame2     ins 'JKO9_s2_phase_1_18_phase.lz16'
+ingame_end
+.endl
+
+;start address, end address, next song index * 5
+songs   dta a(msx.ingame,msx.ingame2),5
+        dta a(msx.ingame2,msx.ingame_end),5
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; Read next byte of the stream into A (song_ptr = get_byte+1)
 ;
 get_byte
-    lda song_data+1
+    lda $1000             ; absolute (3 bytes): operand is replaced by song_ptr
     inc song_ptr
     bne gb_skip
     inc song_ptr+1
@@ -71,18 +87,12 @@ song_ptr = get_byte + 1
 ;
 output_regs
     ldx #8
-or_base
-    lda outbuf,x
-    sta POKEY,x
+@
+    mva outbuf,x POKEY,x
+    mva outbuf+9,x POKEY+$10,x
     dex
-    bpl or_base
-    ldx #17
-or_ext
-    lda outbuf,x
-    sta $D207,x           ; $D207+9 = $D210 ... $D207+17 = $D218
-    dex
-    cpx #8
-    bne or_ext
+    bpl @-
+    
     .if PHASE
     ; STIMER reset of both chips, back to back: both dividers restart in phase
     lda outbuf+18
@@ -97,14 +107,24 @@ no_reset
 ; Song initialization
 ;
 init_song
-	mva #$03 $d20f	;skctl init
-	sta $d21f
-    ; Skip flags: 3 header bytes, bit k -> channel 17-k, LSB first
+    ; X = songs offset of the part to start. Read its fields before X is reused.
+    lda songs,x
+    sta song_ptr
+    lda songs+1,x
+    sta song_ptr+1
+    lda songs+2,x
+    sta song_end_lo
+    lda songs+3,x
+    sta song_end_hi
+    lda songs+4,x
+    sta next_idx
+
+    ; Skip flags: 3 header bytes, bit k -> channel 17-k, LSB first.
+    ; get_byte advances song_ptr, so the stream data follows the header.
     lda #NCH-1
     sta hch
-    ldy #0
 hdr_byte
-    lda song_data,y
+    jsr get_byte
     sta hbyte
     lda #8
     sta bitcount
@@ -118,21 +138,14 @@ hdr_bit
     beq hdr_done          ; channel 0 never has a flag
     dec bitcount
     bne hdr_bit
-    iny
     jmp hdr_byte
 hdr_done
-
-    ; Stream data starts after the 3 header bytes
-    lda #<(song_data+3)
-    sta song_ptr
-    lda #>(song_data+3)
-    sta song_ptr+1
 
     ; Initial values, channels 17..0. Each one goes to outbuf and to ring slot 255.
     lda #>buffers
     sta bptr+1
-    lda #0
-    sta bptr
+    ;lda #0	;not needed
+    ;sta bptr
     ldx #NCH-1
 init_ch
     jsr get_byte
@@ -150,6 +163,7 @@ init_ch
     sta cur_pos
     lda #1
     sta bit_data          ; sentinel bit
+    sta song_finished
     jsr output_regs
     rts
 
@@ -157,10 +171,16 @@ init_ch
 ; Decode one frame (18 channels) and write the POKEYs
 ;
 decode_update
+    	lda song_finished:#$ff
+	bne @+
+	ldx next_idx          ; part ended: start the next one (may be itself)
+	jmp init_song	;JMP (no decoding)
+@
+    
     lda #>buffers
     sta bptr+1
-    lda #0
-    sta bptr
+    ;lda #0	;not needed
+    ;sta bptr
     ldx #NCH-1
 
 chn_loop
@@ -208,10 +228,27 @@ skip_chn
 ; One VBI: UPD updates (each update is one row, see decode_update)
 ;
 play_frame
+
+	lda #30	;sync to the same vcount position
+@	cmp vcount
+	bne @-
+
     lda #UPD
     sta upd_cnt
 upd_loop
-    jsr decode_update
+	mva #$0f colpf0+2
+    	jsr decode_update
+	
+	lda song_ptr+1
+	cmp song_end_hi
+	bne song_continues
+	lda song_ptr
+	cmp song_end_lo
+	bne song_continues
+	mva #0 song_finished
+	
+song_continues	
+	mva #$94 colpf0+2
 	.if UPD > 1
     	ldx vcpause:#15 ;vcount lines (30 scanlines) wait between writes
 @	lda vcount
@@ -223,6 +260,8 @@ upd_loop
     dec upd_cnt
     bne upd_loop
     rts
+
+colpf0	equ $d016
 vcount	equ $d40b
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; Main program (run address): init, then one frame per VBI until the song ends
@@ -235,16 +274,14 @@ delay
     rts
 
 start
-    jsr init_song
+	mva #$03 $d20f	;skctl init
+	sta $d21f
+    mvx #0 next_idx               ; first part of the songs table
+    stx song_finished
+    ;jsr init_song
 main_loop
     jsr wait_frame
     jsr play_frame
-    lda song_ptr+1
-    cmp #>song_end
-    bne main_loop
-    lda song_ptr
-    cmp #<song_end
-    bne main_loop
-    jmp start ;rts
+    jmp main_loop
 
     run start

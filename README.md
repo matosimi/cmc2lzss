@@ -33,7 +33,7 @@ Then assemble a player for the stream you want (see [players/lz16/README.md](pla
 
 ## Version
 
-`cmc2lzss 1.0`. The version is printed when the program starts.
+`cmc2lzss 1.01`. The version is printed when the program starts.
 
 ## Whole-song compression
 
@@ -69,13 +69,13 @@ For each subsong `N` of a module, named `<module>_s<song>[_<mono-safe>]_<N>`:
 
 ```text
 cmc2lzss - converts Atari CMC / CMS (SDCMC) / DMC / CM3 modules into POKEY register streams.
-       version 1.0
+       version 1.01
        Writes SAP-R text files (.sap) and LZSS streams (.lz16) for the players in players/lz16.
 
 USAGE
   cmc2lzss <module> [name=value ...]
   cmc2lzss -h | --help
-  cmc2lzss --test-player <player.xex> <subsong.sap> <values-per-row> <get_byte-hex> [updates-per-frame]
+  cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...]
 
 OPTIONS  (name=value, in any order; plain values after the module also work, in the order below)
   song=N          song index in the module, 0..999. Default 0.
@@ -124,14 +124,15 @@ EXAMPLES
   cmc2lzss CYBER.CMS mono-safe=detune seconds=60
       Detune fix for the first 60 seconds.
 
-  cmc2lzss --test-player players\lz16\player18.xex GEARS_s0_0.sap 18 0x1234
-      Runs a built player in the 6502 core and compares it with the .sap. 0x1234 is the
-      address of song_end in the player's listing (player18.lab / .lst).
+  cmc2lzss --test-player players\lz16\player18.xex 18 0x3D87 0x3D7D 2 GEARS_s0_phase_0.sap GEARS_s0_phase_1.sap
+      Runs a built player in the 6502 core, plays its songs table and checks each part against
+      the .sap of the same table entry. 0x3D87 is get_byte and 0x3D7D is songs, from the player's
+      listing (player18.lst). 2 = updates per frame.
 
 EXIT CODES
   0  done          1  usage or option error
   2  loop layout did not verify against the capture
-  3  --test-player: mismatch or stream not consumed exactly
+  3  --test-player: mismatch, or a part's stream not consumed exactly at its end
 ```
 
 ## License

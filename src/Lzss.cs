@@ -30,6 +30,13 @@ namespace SapRExport
         /// <param name="forceLastLiteral">Force the last byte of stream 0 to be a literal (lzss-sap default).</param>
         public static byte[] Encode(byte[][] streams, bool forceLastLiteral = true)
         {
+            bool[] skip;
+            return Encode(streams, out skip, forceLastLiteral);
+        }
+
+        /// <param name="skipped">Returned per stream: true = constant stream, not stored (flag in header).</param>
+        public static byte[] Encode(byte[][] streams, out bool[] skipped, bool forceLastLiteral = true)
+        {
             int n = streams.Length;
             int sz = streams[0].Length;
             if (sz == 0)
@@ -37,6 +44,7 @@ namespace SapRExport
 
             var w = new BitWriter();
             var skip = new bool[n];
+            skipped = skip;
 
             // Header: skip flags for streams n-1..1
             for (int i = n - 1; i >= 0; i--)
