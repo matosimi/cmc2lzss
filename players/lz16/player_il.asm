@@ -1,25 +1,28 @@
 ;
-; LZSS compressed SAP-R player - stereo interleaved (9 streams, 2 rows per frame)
+; LZSS compressed SAP-R player - stereo interleaved (9 streams, 2 rows per update)
 ; -------------------------------------------------------------------------------
 ;
 ; Plays *_il.lz16 files written by SapRExport. The stream is a normal 9-stream
-; LZSS stream (same format as playlzs16.asm) with two rows per frame:
-;   row 2f   -> base POKEY  ($D200..$D208)
-;   row 2f+1 -> stereo POKEY ($D210..$D218)
-; Each VBI decodes both rows, one after the other.
+; LZSS stream (same format as playlzs16.asm). Each update is two stream rows:
+;   row 2k   -> base POKEY  ($D200..$D208)
+;   row 2k+1 -> stereo POKEY ($D210..$D218)
+; Each VBI runs UPD updates, one after the other.
 ;
-; SFX (mono effects, dynamic channel): a sound effect is played on the first usable channel
-; of the base POKEY, and on the stereo POKEY one update later (one frame with UPD = 2).
-; A channel is usable for the sfx when the song is silent on it (AUDC volume 0), it is not
-; joined (AUDCTL $10 / $08), and its clock and cross clock bits are the normal ones, so the
-; pitch in the sfx table is correct. The channel is kept while it stays usable.
-; sfx_start (X = sfx number) starts an effect; the demo in main starts one every 100 frames.
+; Sound effects (SFX = 1, see sfx.asm): one effect at a time on channel SFX_CH of the POKEYs in
+; SFX_POKEY. The effect advances once per frame; its AUDF/AUDC replace the music values of that
+; channel just before each write, so each register is written once per update.
 ;
-; Entry points (for the test harness):
-;   $0600  init_song   (first call, sets up the song)
+; Songs: the "songs" table lists song parts, 5 bytes each (same as player18.asm):
+;   start address, end address (word), index of the next part * 5
+; Playback starts at songs+0. When a part ends, the next part is started in the first update of
+; the next frame (init_song is run by decode_update, not as a separate call). A part whose next
+; index is its own index loops forever.
+;
+; Entry points:
+;   $0600  init_song   X = songs offset of the part to start (0, 5, 10, ...). Writes row 0 of the part.
 ;   $0603  play_frame  (one frame, call once per VBI)
 ;
-; Assemble with MADS, the compressed song must be in song_il.lz16 next to this file:
+; Assemble with MADS. The .lz16 files are included from this folder:
 ;   mads player_il.asm -o:player_il.xex
 ;
     org $0600
@@ -33,7 +36,13 @@ UPD = 2
 ; carried by the base rows). PHASE = 0 for all other files.
 PHASE = 0
 NCH = 9 + PHASE
-HDR = (NCH + 6) / 8                 ; header bytes holding the NCH-1 skip flags
+
+; SFX = 1: sound effects (sfx.asm, data in sfx_data.asm), merged into the music before each write.
+SFX       = 1
+SFX_CH    = 4               ; channel 1..4 used by the effects
+SFX_POKEY = 3               ; 1 = base POKEY, 2 = stereo POKEY, 3 = both
+SFX_DEMO  = 1               ; 1 = the main loop starts effect 0 / 1 every 100 frames
+SFX_REG   = (SFX_CH-1)*2    ; register index of the channel's AUDF (AUDC = SFX_REG+1)
 
 
     org $80
@@ -47,44 +56,33 @@ upd_cnt     .ds 1
 hbyte       .ds 1
 bitcount    .ds 1
 hch         .ds 1
-
-; SFX state
-sfx_ptr     .ds 2               ; position in the current sfx (AUDF,AUDC pairs, AUDF $FF ends)
-sfx_active  .ds 1
-cur_f       .ds 1               ; sfx values for this frame
-cur_c       .ds 1
-cur_on      .ds 1               ; 1 = sfx sounding this frame
-e_f         .ds 1               ; sfx values to emit on the POKEY being written
-e_c         .ds 1
-e_on        .ds 1
-pk_p        .ds 1               ; POKEY being written: 0 base, 1 stereo
-sfx_ch      .ds 2               ; sticky sfx channel per POKEY (0..3, $FF = none)
-h0_f        .ds 1               ; sfx values of the last update (stereo delay line)
-h0_c        .ds 1
-h0_on       .ds 1
-h1_f        .ds 1               ; sfx values two updates ago
-h1_c        .ds 1
-h1_on       .ds 1
-demo_t      .ds 1
-demo_n      .ds 1
+song_end_lo .ds 1         ; end address of the current part
+song_end_hi .ds 1
+next_idx    .ds 1         ; songs offset of the part that follows the current one
+song_finished .ds 1       ; 1 = playing a part, 0 = the next update starts the next part
+pk_p        .ds 1         ; POKEY being written: 0 base, 1 stereo
 
     org $2000
 buffers
     .ds 256 * NCH
 outbuf
     .ds NCH
-wbuf                            ; what is written to the POKEY: outbuf plus the sfx
-    .ds NCH
 
-song_data
-    ins 'song_il.lz16'
-song_end
+; Song parts (one .lz16 per part, same layout as player18.asm)
+.local msx
+ingame      ins 'song_il_0.lz16'
+ingame2     ins 'song_il_1.lz16'
+ingame_end
+.endl
+
+songs   dta a(msx.ingame,msx.ingame2),5
+        dta a(msx.ingame2,msx.ingame_end),5
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; Read next byte of the stream into A (song_ptr = get_byte+1)
 ;
 get_byte
-    lda song_data+1
+    lda $1000             ; absolute (3 bytes): operand is replaced by song_ptr
     inc song_ptr
     bne gb_skip
     inc song_ptr+1
@@ -93,95 +91,32 @@ gb_skip
 song_ptr = get_byte + 1
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; SFX channel choice. Masks: AUDCTL bits that must be 0 for channel 1..4 to be usable
-;   ch1: $10 join, $40 1.79MHz, $04 clocked from ch3, $01 15kHz
-;   ch2: $10 join, $02 clocked from ch4, $01 15kHz
-;   ch3: $08 join, $20 1.79MHz, $04 (ch1 clocked from ch3 would follow our AUDF)
-;   ch4: $08 join, $02 (ch2 clocked from ch4 would follow our AUDF)
-;
-pk_mask     dta $55,$13,$2C,$0A
-pk_audf     dta 0,2,4,6         ; register index of AUDF per channel
-pk_audc     dta 1,3,5,7         ; register index of AUDC per channel
-
-; usable: Y = channel 0..3 of the row in outbuf. A = 1 usable, 0 not.
-usable
-    lda pk_mask,y
-    and outbuf+8                ; AUDCTL of the row
-    bne us_no
-    lda pk_audc,y
-    tax
-    lda outbuf,x
-    and #$0f                    ; song silent on this channel?
-    bne us_no
-    lda #1
-    rts
-us_no
-    lda #0
-    rts
-
-; pick: X = POKEY (0 base, 1 stereo). Keeps sfx_ch,X while usable, else takes the first
-; usable channel (ch4 first). sfx_ch,X = $FF when no channel is free (the sfx is dropped).
-pick
-    stx pk_p
-    lda sfx_ch,x
-    cmp #$ff
-    beq pk_scan
-    tay
-    jsr usable
-    beq pk_scan                 ; not usable any more
-    rts
-pk_scan
-    ldy #3
-pk_loop
-    jsr usable
-    bne pk_found
-    dey
-    bpl pk_loop
-    ldx pk_p
-    lda #$ff
-    sta sfx_ch,x
-    rts
-pk_found
-    ldx pk_p
-    tya
-    sta sfx_ch,x
-    rts
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; emit: X = POKEY (0 = base $D200, 1 = stereo $D210).
-; Copies outbuf to wbuf, puts the sfx values (e_f, e_c) on the sfx channel of this POKEY
-; when e_on is set and a channel is picked, and writes the 9 values.
+; emit: X = POKEY (0 = base $D200, 1 = stereo $D210). Writes the 9 values of the row in outbuf.
+; With SFX, when this POKEY is in SFX_POKEY, the effect's AUDF/AUDC replace the music values of
+; channel SFX_CH first (saved, and put back after the write), so each register is written once.
 ;
 emit
     stx pk_p
-    ldy #8
-em_cp
-    lda outbuf,y
-    sta wbuf,y
-    dey
-    bpl em_cp
+    .if SFX
+    lda #0
+    sta sfx_pt
+    lda sfx_on
+    beq em_go
+    lda sfx_sel,x
+    beq em_go
+    mva outbuf+SFX_REG sfx_sv
+    mva outbuf+SFX_REG+1 sfx_sv+1
+    mva sfx_f outbuf+SFX_REG
+    mva sfx_c outbuf+SFX_REG+1
+    inc sfx_pt
+em_go
+    .endif
 
-    lda e_on
-    beq em_wr
-    ldx pk_p
-    lda sfx_ch,x
-    cmp #$ff
-    beq em_wr
-    tay
-    lda pk_audf,y
-    tax
-    lda e_f
-    sta wbuf,x
-    inx
-    lda e_c
-    sta wbuf,x
-
-em_wr
     ldx pk_p
     bne em_ext
     ldy #8
 em_wb
-    lda wbuf,y
+    lda outbuf,y
     sta $D200,y
     dey
     bpl em_wb
@@ -193,77 +128,57 @@ em_wb
     sta $D219
 no_reset
     .endif
-    rts
+    jmp em_done
 em_ext
     ldy #8
 em_we
-    lda wbuf,y
+    lda outbuf,y
     sta $D210,y
     dey
     bpl em_we
+em_done
+
+    .if SFX
+    lda sfx_pt
+    beq em_r
+    mva sfx_sv outbuf+SFX_REG
+    mva sfx_sv+1 outbuf+SFX_REG+1
+em_r
+    .endif
     rts
+
+    .if SFX
+sfx_sel     dta SFX_POKEY&1, [SFX_POKEY&2]/2    ; 1 = this POKEY (base, stereo) gets the effect
+sfx_pt      dta 0                               ; 1 = outbuf holds the effect values now
+    .endif
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; SFX playback. sfx_start: X = sfx number. sfx_step: once per VBI, sets cur_f/cur_c/cur_on.
-;
-sfx_start
-    lda sfx_tab_lo,x
-    sta sfx_ptr
-    lda sfx_tab_hi,x
-    sta sfx_ptr+1
-    lda #1
-    sta sfx_active
-    rts
-
-sfx_step
-    lda sfx_active
-    beq sst_off
-    ldy #0
-    lda (sfx_ptr),y
-    cmp #$ff
-    beq sst_end
-    sta cur_f
-    iny
-    lda (sfx_ptr),y
-    sta cur_c
-    lda #1
-    sta cur_on
-    lda sfx_ptr
-    clc
-    adc #2
-    sta sfx_ptr
-    bcc sst_r
-    inc sfx_ptr+1
-sst_r
-    rts
-sst_end
-    lda #0
-    sta sfx_active
-sst_off
-    lda #0
-    sta cur_on
-    rts
-
-; sound effects: pairs of AUDF, AUDC (one per VBI), $FF as AUDF ends the effect
-sfx_0                           ; falling blip
-    dta 40,$AF, 36,$AF, 32,$AE, 28,$AE, 24,$AC, 20,$AA, 16,$A8, 12,$A6, 8,$A4, $FF
-sfx_1                           ; two tones
-    dta 12,$AF, 12,$AF, 12,$AF, 20,$AF, 20,$AF, 20,$AF, 30,$AE, 30,$AE, $FF
-sfx_tab_lo  dta <sfx_0,<sfx_1
-sfx_tab_hi  dta >sfx_0,>sfx_1
-
-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; Song initialization: row 0 (base init values) and row 1 (first stereo row)
+; Song initialization, called from decode_update in the first update of a part.
+; X = songs offset of the part. Its first update is row 0 (base) and row 1 (stereo).
 ;
 init_song
 	mva #$03 $d20f	;skctl init
 	sta $d21f
-    ; Skip flags: 1 header byte, bit k -> channel 8-k, LSB first
+    ; X = songs offset of the part to start. Read its fields before X is reused.
+    lda songs,x
+    sta song_ptr
+    lda songs+1,x
+    sta song_ptr+1
+    lda songs+2,x
+    sta song_end_lo
+    lda songs+3,x
+    sta song_end_hi
+    lda songs+4,x
+    sta next_idx
+    lda #1
+    sta song_finished
+
+    ; Skip flags: 1 or 2 header bytes (NCH-1 flags), bit k -> channel NCH-1-k, LSB first.
+    ; get_byte advances song_ptr, so the stream data follows the header.
     lda #NCH-1
     sta hch
-    ldy #0
 hdr_byte
-    lda song_data,y
+    jsr get_byte
     sta hbyte
     lda #8
     sta bitcount
@@ -277,15 +192,8 @@ hdr_bit
     beq hdr_done          ; channel 0 never has a flag
     dec bitcount
     bne hdr_bit
-    iny
     jmp hdr_byte
 hdr_done
-
-    ; Stream data starts after the 1 header byte
-    lda #<(song_data+HDR)
-    sta song_ptr
-    lda #>(song_data+HDR)
-    sta song_ptr+1
 
     ; Initial values, channels 8..0 (row 0)
     lda #>buffers
@@ -309,19 +217,6 @@ init_ch
     sta cur_pos
     lda #1
     sta bit_data          ; sentinel bit
-    lda #0
-    sta sfx_active
-    sta cur_on
-    sta h0_on
-    sta h1_on
-    sta e_on
-    lda #$ff
-    sta sfx_ch
-    sta sfx_ch+1
-    lda #50
-    sta demo_t
-    lda #0
-    sta demo_n
     ldx #0
     jsr emit              ; row 0 -> base POKEY
 
@@ -381,88 +276,31 @@ skip_chn
     rts
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; One frame: base row, then stereo row
+; One update: base row, then stereo row. When a part has ended, the first update of the next
+; frame runs init_song instead (it writes the part's row 0 and row 1 as this update).
 ;
 decode_update
+    lda song_finished
+    bne du_go
+    ldx next_idx          ; part ended: start the next one (may be itself)
+    jmp init_song
+
+du_go
     jsr decode_row              ; base row
-    lda cur_f
-    sta e_f
-    lda cur_c
-    sta e_c
-    lda cur_on
-    sta e_on
-    beq du_b
-    ldx #0
-    jsr pick
-du_b
     ldx #0
     jsr emit
-
     jsr decode_row              ; stereo row
-    .if UPD=1
-    lda h0_f                    ; sfx one update late
-    sta e_f
-    lda h0_c
-    sta e_c
-    lda h0_on
-    sta e_on
-    .else
-    lda h1_f                    ; sfx two updates late (one frame with UPD = 2)
-    sta e_f
-    lda h1_c
-    sta e_c
-    lda h1_on
-    sta e_on
-    .endif
-    beq du_e
-    ldx #1
-    jsr pick
-du_e
     ldx #1
     jsr emit
-
-    ; push this update's sfx values into the delay line
-    .if UPD=1
-    lda cur_f
-    sta h0_f
-    lda cur_c
-    sta h0_c
-    lda cur_on
-    sta h0_on
-    .else
-    lda h0_f
-    sta h1_f
-    lda h0_c
-    sta h1_c
-    lda h0_on
-    sta h1_on
-    lda cur_f
-    sta h0_f
-    lda cur_c
-    sta h0_c
-    lda cur_on
-    sta h0_on
-    .endif
-    rts
-
-demo_sfx                        ; demo trigger: sfx 0 and 1 alternately every 100 frames
-    dec demo_t
-    bne ds_r
-    lda #100
-    sta demo_t
-    lda demo_n
-    eor #1
-    sta demo_n
-    tax
-    jsr sfx_start
-ds_r
     rts
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; One VBI: UPD updates (each update is one row, see decode_update)
+; One VBI: UPD updates (each update is one row pair, see decode_update)
 ;
 play_frame
-    jsr sfx_step                ; sfx values for this frame
+    .if SFX
+    jsr sfx_step                ; effect values for this frame (all its updates use them)
+    .endif
     lda #UPD
     sta upd_cnt
 upd_loop
@@ -478,11 +316,14 @@ upd_loop
     dec upd_cnt
     jne upd_loop
     rts
+	.if UPD = 1
+vcpause	dta 15			; no wait between updates with UPD = 1; the SELECT/START UI still uses it
+	.endif
 
 consol	equ $d01f
 vcount	equ $d40b
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; Main program (run address): init, then one frame per VBI until the song ends
+; Main program (run address): one frame per VBI until the song ends
 ;
 wait_frame
     lda 20
@@ -492,11 +333,15 @@ delay
     rts
 
 start
-    jsr init_song
+    lda #0
+    sta next_idx          ; first part: songs+0
+    sta song_finished     ; 0 = start the part in the first update of the first frame
 main_loop
 	mva #8 consol
     jsr wait_frame
-    jsr demo_sfx
+    .if SFX && SFX_DEMO
+    jsr sfx_demo_tick
+    .endif
     jsr play_frame
     write_addr
     lda consol
@@ -504,17 +349,18 @@ main_loop
     beq cont	;skip
     cmp #5
     beq plus
-    cmp #6 
+    cmp #6
     beq minus
-    sta con_old       
-cont    
+    sta con_old
+cont
     lda song_ptr+1
-    cmp #>song_end
+    cmp song_end_hi
     bne main_loop
     lda song_ptr
-    cmp #<song_end
+    cmp song_end_lo
     bne main_loop
-    jmp start
+    mva #0 song_finished  ; the next frame starts the next part
+    jmp main_loop
 
 plus
 	sta con_old
@@ -547,7 +393,7 @@ go
 	txa
 	ora #$10
 	sta $bc4f
-	rts	
+	rts
 .endp
 
 .proc	write_addr
@@ -580,12 +426,16 @@ letter	sub #10
 	rts
 .endp
 
+    .if SFX
+    icl 'sfx.asm'
+    .endif
+
 	icl "matosimi_macros.asx"
-	
+
 	org $bc40
 	dta d' vcount delay: 15     ',d'lzss sdcmc player'*,0
 	dta d' addr: $ffff                            '
 :40	dta 0
 	dta d' SELECT/START to change vcount delay.    '
-	
+
     run start

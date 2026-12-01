@@ -65,7 +65,7 @@ namespace Sf.Asap
 
 		readonly byte[] Covox = new byte[4];
 
-		readonly PokeyPair Pokeys = new PokeyPair();
+		internal readonly PokeyPair Pokeys = new PokeyPair();   // internal: the test harness renders audio from it
 
 		readonly ASAPInfo ModuleInfo = new ASAPInfo();
 
@@ -394,7 +394,7 @@ namespace Sf.Asap
 		{
 			if (!this.harnessReady)
 			{
-				this.Pokeys.Initialize(true, true);   // what PlaySong does before running the init routine
+				this.Pokeys.Initialize(this.ModuleInfo.IsNtsc(), true);   // what PlaySong does; PAL for a loaded .xex, as the video timing
 				this.harnessReady = true;
 			}
 			this.NextPlayerCycle = 8388608;

@@ -36,6 +36,13 @@ UPD = 2
 PHASE = 1
 NCH = 18 + PHASE
 
+; SFX = 1: sound effects (sfx.asm, data in sfx_data.asm), merged into the music before each write.
+SFX       = 1
+SFX_CH    = 4               ; channel 1..4 used by the effects
+SFX_POKEY = 3               ; 1 = base POKEY, 2 = stereo POKEY, 3 = both
+SFX_DEMO  = 1               ; 1 = the main loop starts effect 0 / 1 every 100 frames
+SFX_REG   = (SFX_CH-1)*2    ; register index of the channel's AUDF (AUDC = SFX_REG+1)
+
 
     org $80
 chn_copy    .ds NCH
@@ -63,12 +70,14 @@ outbuf
 .local msx
 ingame      ins 'JKO9_s2_phase_0_18_phase.lz16'
 ingame2     ins 'JKO9_s2_phase_1_18_phase.lz16'
-ingame_end
+title	  ins 'JKO9_s1_phase_0_18_phase.lz16'
+_end
 .endl
 
 ;start address, end address, next song index * 5
 songs   dta a(msx.ingame,msx.ingame2),5
-        dta a(msx.ingame2,msx.ingame_end),5
+        dta a(msx.ingame2,msx.title),5
+	dta a(msx.title,msx._end),10
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; Read next byte of the stream into A (song_ptr = get_byte+1)
@@ -83,16 +92,50 @@ gb_skip
 song_ptr = get_byte + 1
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; Write outbuf[0..17] to the two POKEYs
+; Write outbuf[0..17] to the two POKEYs. With SFX the effect's AUDF/AUDC replace the music
+; values of channel SFX_CH first (saved, and put back after the write), so each register is
+; written once.
 ;
 output_regs
+    .if SFX
+    lda sfx_on
+    beq or_write
+    .if SFX_POKEY & 1
+    mva outbuf+SFX_REG sfx_sv
+    mva outbuf+SFX_REG+1 sfx_sv+1
+    mva sfx_f outbuf+SFX_REG
+    mva sfx_c outbuf+SFX_REG+1
+    .endif
+    .if SFX_POKEY & 2
+    mva outbuf+9+SFX_REG sfx_sv+2
+    mva outbuf+9+SFX_REG+1 sfx_sv+3
+    mva sfx_f outbuf+9+SFX_REG
+    mva sfx_c outbuf+9+SFX_REG+1
+    .endif
+or_write
+    .endif
+
     ldx #8
 @
     mva outbuf,x POKEY,x
     mva outbuf+9,x POKEY+$10,x
     dex
     bpl @-
-    
+
+    .if SFX
+    lda sfx_on
+    beq or_music
+    .if SFX_POKEY & 1
+    mva sfx_sv outbuf+SFX_REG
+    mva sfx_sv+1 outbuf+SFX_REG+1
+    .endif
+    .if SFX_POKEY & 2
+    mva sfx_sv+2 outbuf+9+SFX_REG
+    mva sfx_sv+3 outbuf+9+SFX_REG+1
+    .endif
+or_music
+    .endif
+
     .if PHASE
     ; STIMER reset of both chips, back to back: both dividers restart in phase
     lda outbuf+18
@@ -228,6 +271,9 @@ skip_chn
 ; One VBI: UPD updates (each update is one row, see decode_update)
 ;
 play_frame
+    .if SFX
+    jsr sfx_step          ; effect values for this frame (both updates use them)
+    .endif
 
 	lda #30	;sync to the same vcount position
 @	cmp vcount
@@ -276,12 +322,19 @@ delay
 start
 	mva #$03 $d20f	;skctl init
 	sta $d21f
-    mvx #0 next_idx               ; first part of the songs table
-    stx song_finished
-    ;jsr init_song
+    mvx #10 next_idx               ; first part of the songs table
+    mvx #0 song_finished	;causes init on the next decode
+
 main_loop
     jsr wait_frame
+    .if SFX && SFX_DEMO
+    jsr sfx_demo_tick
+    .endif
     jsr play_frame
     jmp main_loop
+
+    .if SFX
+    icl 'sfx.asm'
+    .endif
 
     run start

@@ -29,14 +29,48 @@ namespace SapRExport
             {
                 if (args.Length < 7)
                 {
-                    Console.Error.WriteLine("usage: cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...]");
+                    Console.Error.WriteLine("usage: cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...] [wav=file.wav]");
                     return 1;
+                }
+                var saps = new List<string>();
+                string wav = null;
+                for (int i = 6; i < args.Length; i++)
+                {
+                    if (args[i].StartsWith("wav=", StringComparison.OrdinalIgnoreCase))
+                        wav = args[i].Substring(4);
+                    else
+                        saps.Add(args[i]);
                 }
                 return PlayerTest.Run(args[1], int.Parse(args[2]),
                                       Convert.ToInt32(args[3], 16),
                                       Convert.ToInt32(args[4], 16),
-                                      int.Parse(args[5]),
-                                      new List<string>(args).GetRange(6, args.Length - 6));
+                                      int.Parse(args[5]), saps, wav);
+            }
+
+            if (args[0] == "--compare-wav")
+            {
+                if (args.Length != 3 && args.Length != 4)
+                {
+                    Console.Error.WriteLine("usage: cmc2lzss --compare-wav <a.wav> <b.wav> [envelope-block-ms]");
+                    return 1;
+                }
+                PlayerTest.CompareWav(args[1], args[2], args.Length == 4 ? double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture) : 1.0);
+                return 0;
+            }
+
+            if (args[0] == "--render-sap")
+            {
+                if (args.Length < 5)
+                {
+                    Console.Error.WriteLine("usage: cmc2lzss --render-sap <out.wav> <updates-per-frame> <sequence e.g. 0,1,1,1> <part0.sap> [part1.sap ...]");
+                    return 1;
+                }
+                var sequence = new List<int>();
+                foreach (string s in args[3].Split(','))
+                    sequence.Add(int.Parse(s));
+                PlayerTest.RenderSap(args[1], int.Parse(args[2]), sequence.ToArray(),
+                                     new List<string>(args).GetRange(4, args.Length - 4));
+                return 0;
             }
 
             Console.WriteLine("cmc2lzss " + Version);
@@ -133,6 +167,18 @@ namespace SapRExport
 
             PrintReport(module, song, dump, rows, layout, perUpdate, fix, monoSafe);
             PrintTotals();
+
+            if (settings.Wav != null)
+            {
+                // Relative names go into the output folder, next to the .sap and .lz16 files.
+                string wavPath = Path.IsPathRooted(settings.Wav) ? settings.Wav : Path.Combine(outDir, settings.Wav);
+                const int LoopPasses = 2;
+                double secs = WavRender.RenderSong(wavPath, rows, layout, dump.UpdatesPerFrame, dump.Ntsc,
+                                                   dump.Streams == 18, LoopPasses);
+                Console.WriteLine("wav      : " + wavPath + "  (" + secs.ToString("0.0", CultureInfo.InvariantCulture) + " s, " +
+                                  (layout.Loop.Count == 0 ? "the whole song, no loop found"
+                                                          : "intro, then the loop body x" + LoopPasses) + ")");
+            }
             Console.WriteLine("verify   : " + (ok ? "OK (layout rebuilds the capture)" : "FAILED"));
             return ok ? 0 : 2;
         }
@@ -151,6 +197,7 @@ namespace SapRExport
             public string Mode = "both";
             public string Rate = "auto";
             public string MonoSafe = "off";
+            public string Wav;          // null = no WAV
         }
 
         // Plain (unnamed) values after the module are read in this order, as in the older command line.
@@ -216,6 +263,11 @@ namespace SapRExport
                 case "mono-safe":
                     s.MonoSafe = OneOf(key, val, "off", "detune", "phase");
                     break;
+                case "wav":
+                    if (val.Length == 0)
+                        throw new ArgumentException("wav needs a file name");
+                    s.Wav = val;
+                    break;
                 default:
                     throw new ArgumentException("unknown option '" + key + "='");
             }
@@ -254,7 +306,9 @@ namespace SapRExport
 USAGE
   cmc2lzss <module> [name=value ...]
   cmc2lzss -h | --help
-  cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...]
+  cmc2lzss --test-player <player.xex> <values-per-row> <get_byte-hex> <songs-hex> <updates-per-frame> <part0.sap> [part1.sap ...] [wav=file.wav]
+  cmc2lzss --render-sap <out.wav> <updates-per-frame> <sequence> <part0.sap> [part1.sap ...]
+  cmc2lzss --compare-wav <a.wav> <b.wav> [envelope-block-ms]
 
 OPTIONS  (name=value, in any order; plain values after the module also work, in the order below)
   song=N          song index in the module, 0..999. Default 0.
@@ -277,13 +331,19 @@ OPTIONS  (name=value, in any order; plain values after the module also work, in 
                     phase       extra stream with a reset flag; the players write STIMER on
                                 both chips when the clashing pitches change. Build the players
                                 with PHASE = 1 and use the *_phase.lz16 files.
+  wav=FILE        also write the sound of the converted song (WAV, 44.1 kHz, 16-bit stereo):
+                  the parts in playback order, the loop body twice, at the module's frame
+                  rate, with the phase resets. A relative path is inside the out folder.
 
 OUTPUT  per subsong N, named <module>_s<song>[_<mono-safe>]_<N>:
   .sap            raw SAP-R file, one row per update (for lzss-sap and --test-player).
-                  Header: SAP, AUTHOR ""cmc2lzss:"" then ""stereo18"" or ""mono9"", then "" 2xVBI"" (two updates per frame, double-mode CMS and DMC) or "" 1xVBI"" (one update per frame), then
-                  then "" detune"" or "" phase"". AUTHOR is
-                  cut to 30 characters. NAME is the full original file name.
+                  Header: SAP, AUTHOR ""cmc2lzss:"" + ""stereo18"" or ""mono9"", then "" 2xVBI""
+                  (two updates per frame: double-mode CMS and DMC) or "" 1xVBI"", then "" detune""
+                  or "" phase"". AUTHOR is cut to 30 characters. NAME is the full original file name.
   .lz16           LZSS stream for the player. Suffix: _18, _il, _18_phase or _il_phase.
+                  Each part is whole frames (UPD x F rows). Row 0 is the first update of the part,
+                  written by init_song; the next update decodes row 1. No row is stored twice.
+                  The console prints the skipped (constant) streams of each .lz16 by register name.
   The console report lists the subsongs and the playback order: intro once, then the loop
   body, which repeats forever (if a loop was found).
 
@@ -297,16 +357,28 @@ EXAMPLES
   cmc2lzss GEARS.CMS out=build seconds=120 mode=18
       Only the 18-stream layout, 120 s of music, into folder build.
 
+  cmc2lzss JKO9.CMS song=2 out=build mode=18 wav=jko9.wav
+      Also writes build\jko9.wav: the intro, then the loop body twice, as the players play it.
+
   cmc2lzss CYBER.CMS song=2 rate=1
       Song 2, one row per video frame (for double-mode CMS with UPD = 1 players).
 
   cmc2lzss CYBER.CMS mono-safe=detune seconds=60
       Detune fix for the first 60 seconds.
 
-  cmc2lzss --test-player players\lz16\player18.xex 18 0x3D87 0x3D7D 2 GEARS_s0_phase_0.sap GEARS_s0_phase_1.sap
+  cmc2lzss --test-player players\lz16\player18.xex 18 0x3DAF 0x3DA0 2 GEARS_s0_0.sap GEARS_s0_1.sap wav=player.wav
       Runs a built player in the 6502 core and plays its songs table: each part is checked
-      against the .sap of the same table entry (entry 0 = first .sap). 0x3D87 is get_byte and
-      0x3D7D is songs, both from the player's listing (player18.lst). 2 = updates per frame.
+      against the .sap of the same table entry (entry 0 = first .sap). 0x3DAF is get_byte and
+      0x3DA0 is songs, from player18.lst (must be next to the .xex). 2 = updates per frame.
+      wav= also writes the sound the player makes.
+
+  cmc2lzss --render-sap ref.wav 2 0,1,1,1 GEARS_s0_0.sap GEARS_s0_1.sap
+      Reference sound of the .sap rows, parts played in the order 0,1,1,1. Use files
+      without mono-safe=phase (the STIMER resets are not in the .sap).
+
+  cmc2lzss --compare-wav player.wav ref.wav 20
+      Compares two WAV files: levels, and the loudness envelope in 20 ms blocks
+      (correlation, time offset, level difference).
 
 EXIT CODES
   0  done          1  usage or option error
